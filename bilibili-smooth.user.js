@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站流畅播放
 // @namespace    https://github.com/not502/bilibili-smooth
-// @version      2.0.1
+// @version      2.0.2
 // @description  把 B 站 playurl 下发的 P2P/PCDN 流换回正规 CDN 源，缓解播放卡顿；不改画质、编码、弹幕等任何播放设置。
 // @author       renji
 // @match        https://www.bilibili.com/*
@@ -22,7 +22,7 @@
   if (window.__biliSmoothInstalled__) return; // 防重复安装
   window.__biliSmoothInstalled__ = true;
 
-  const VERSION = '2.0.1';
+  const VERSION = '2.0.2';
   const log = (...a) => { try { console.log('[BiliSmooth]', ...a); } catch (e) { /* 忽略 */ } };
   const warn = (...a) => { try { console.warn('[BiliSmooth]', ...a); } catch (e) { /* 忽略 */ } };
 
@@ -50,12 +50,79 @@
     return null;
   }
 
-  // P2P/PCDN 主机：xy<ip 编码>.mcdn.bilivideo.(cn|com)、upos-sz-p2p、*.szbdyd.com，以及带 B 站取流路径的第三方边缘域名
+  // 解析取流 URL 的主机/端口/路径/查询（不依赖全局 URL，异常输入返回 null）
+  function parseStreamUrl(u) {
+    const m = /^(?:https?:)?\/\/([^/?#]+)([^?#]*)(?:\?([^#]*))?/i.exec(u);
+    if (!m) return null;
+    let authority = m[1];
+    const at = authority.lastIndexOf('@');
+    if (at >= 0) authority = authority.slice(at + 1);
+    let host = authority, port = '';
+    if (host.charAt(0) === '[') {
+      const end = host.indexOf(']');
+      if (end < 0) return null;
+      const rest = host.slice(end + 1);
+      if (rest && rest.charAt(0) !== ':') return null;
+      port = rest.slice(1);
+      host = host.slice(0, end + 1);
+    } else {
+      const colon = host.indexOf(':');
+      if (colon >= 0) { port = host.slice(colon + 1); host = host.slice(0, colon); }
+    }
+    if (!host || (port && !/^\d{1,5}$/.test(port))) return null;
+    return { host: host.toLowerCase().replace(/\.$/, ''), port, path: m[2] || '/', query: m[3] || '' };
+  }
+
+  // 已知 PCDN 域名族（社区研究：Bilibili-Evolved / MBGTEB / rewrite.js / CdnService）：
+  // *.mcdn.bilivideo.(cn|com|net)、*.pcdn.bilivideo.(cn|com|net)、*p2p.bilivideo.(cn|com|net)
+  // （含 upos-sz-p2p / upos-hz-p2p）、*.szbdyd.com、*.mountaintoys.cn、*.nexusedgeio.com、
+  // *.ahdohpiechei.com，以及 302 到住宅 P2P 节点的 upos-*302* 与 mirror14b
+  const P2P_HOST_RE = /(?:^|\.)(?:mcdn|pcdn)\.bilivideo\.(?:cn|com|net)$|p2p\.bilivideo\.(?:cn|com|net)$/i;
+  const P2P_SUFFIXES = ['.szbdyd.com', '.mountaintoys.cn', '.nexusedgeio.com', '.ahdohpiechei.com'];
+  const P2P_HOSTS = ['upos-sz-mirror14b.bilivideo.com'];
+  const BILI_CDN_HOST_RE = /(?:^|\.)(?:bilivideo\.(?:cn|com|net)|akamai(?:zed|hd|edge)\.net)$/i;
+  const BILI_STREAM_PATH_RE = /^\/(?:v1\/resource\/|upgcxcode\/)/i;
+
+  function isKnownP2PHost(host) {
+    if (P2P_HOST_RE.test(host)) return true;
+    if (P2P_HOSTS.indexOf(host) >= 0) return true;
+    if (host.indexOf('upos-') === 0 && host.split('.')[0].indexOf('302') >= 0) return true;
+    for (const s of P2P_SUFFIXES) {
+      if (host === s.slice(1) || (host.length > s.length && host.slice(-s.length) === s)) return true;
+    }
+    return false;
+  }
+
+  // query 中 os=mcdn（伪装成第三方边缘域名的 PCDN 靠它识别）
+  function hasMcdnQuery(query) {
+    if (!query) return false;
+    for (const kv of query.split('&')) {
+      const eq = kv.indexOf('=');
+      if (eq <= 0) continue;
+      if (kv.slice(0, eq).toLowerCase() === 'os' && /^mcdn/i.test(kv.slice(eq + 1))) return true;
+    }
+    return false;
+  }
+
+  // P2P/PCDN 判定：不再只看取流路径，任意路径均可识别——
+  //  1) 已知 PCDN 域名族（见上）；
+  //  2) 行为特征：非默认端口（80/443 以外，如 :4483/:8082）或 query 带 os=mcdn；
+  //  3) 带 B 站取流路径（/upgcxcode/、/v1/resource/）的非 bilivideo/akamai 第三方主机。
+  // 正常 upos 镜像、*.akamaized.net / *.akamaihd.net / *.akamaiedge.net 与默认端口（含显式 :443）的 bilivideo 主机不判为 PCDN。
   function isP2PUrl(u) {
     if (typeof u !== 'string' || u.length < 20) return false;
-    if (/^https?:\/\/[^/]*(?:mcdn\.bilivideo\.(?:cn|com)|p2p\.bilivideo\.(?:cn|com))(?::\d+)?\//i.test(u)) return true;
-    if (/^https?:\/\/[^/]*szbdyd\.com(?::\d+)?\//i.test(u)) return true;
-    return /^https?:\/\/(?![^/]*bilivideo\.(?:cn|com))[^/]+\/(?:v1\/resource\/)?upgcxcode\//i.test(u);
+    try {
+      const p = parseStreamUrl(u);
+      if (!p) return false;
+      if (isKnownP2PHost(p.host)) return true;
+      const port = p.port ? parseInt(p.port, 10) : 0;
+      if (port && port !== 80 && port !== 443) return true;
+      if (hasMcdnQuery(p.query)) return true;
+      if (!BILI_CDN_HOST_RE.test(p.host) && BILI_STREAM_PATH_RE.test(p.path)) return true;
+      return false;
+    } catch (e) {
+      return false;
+    }
   }
 
   // 换源一个流条目（dash.video/audio 或 durl 元素）
@@ -239,13 +306,13 @@
           if (typeof text === 'string' && text) {
             const body = JSON.parse(text);
             const res = processPlayinfoBody(body);
-            if (res.changed) newText = JSON.stringify(body);
+            if (res.changed) { newText = JSON.stringify(body); reportRewrite(res); }
           }
         } else if (rt === 'json') {
           const obj = respDesc.get.call(xhr);
           if (obj && typeof obj === 'object') {
             const res = processPlayinfoBody(obj);
-            if (res.changed) newObj = obj;
+            if (res.changed) { newObj = obj; reportRewrite(res); }
           }
         }
       } catch (e) { warn('xhr 响应处理失败，保持原响应：', e && e.message); }

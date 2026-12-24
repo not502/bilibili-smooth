@@ -2,7 +2,8 @@
 /* =============================================================================
  * bilibili-smooth.user.js 回放测试（Node 直接运行：node test/harness/run-tests.js）
  *
- * v2.0.1：脚本只做 P2P/PCDN 换源（不改画质/编码/弹幕等任何播放设置）。
+ * v2.0.2：脚本只做 P2P/PCDN 换源（不改画质/编码/弹幕等任何播放设置）；
+ * 本版新增第三方 PCDN 边缘主机多特征判定与 XHR 通道换源报告回归用例。
  *
  * 方法：读取工作区根目录 bilibili-smooth.user.js 源码，用 vm 在桩化全局环境中
  * 【真实 eval 执行】（非静态检查），再用 test/samples/ 下的真实接口样本回放：
@@ -84,6 +85,18 @@ Object.defineProperty(FakeXHR.prototype, 'responseText', {
   configurable: true,
   get() { return this.__text; },
 });
+
+// 捕获 showToast 追加到 document.body 的提示文本（脚本每次换源成功弹一次提示）
+function captureToasts(sb) {
+  const toasts = [];
+  const body = sb.document.body;
+  const origAppend = body.appendChild;
+  body.appendChild = function (child) {
+    if (child && typeof child.textContent === 'string' && child.textContent) toasts.push(child.textContent);
+    return origAppend.call(this, child);
+  };
+  return toasts;
+}
 
 const PLAYURL_URL = provenance.playurlUrl;
 const VIEW_URL = provenance.viewUrl;
@@ -171,15 +184,30 @@ const EDGE_URL = 'https://lve7981c.edge.mountaintoys.cn:4483/upgcxcode/99/91/137
 const MIRROR_URL = 'https://upos-sz-mirrorcoso1.bilivideo.com/upgcxcode/99/91/137649199/137649199_da2x1-1-100110.m4s?os=coso1bv&upsig=xyz';
 const SZBDYD_URL = 'https://xy10x20x30x40xy.szbdyd.com:4483/upgcxcode/99/91/137649199/137649199_da2x1-1-100110.m4s?os=mcdn&upsig=abc';
 
+// 评论（evidence/issue-1.md:23-24）中的第三方 PCDN 边缘主机：B 站把 PCDN 伪装成 *.edge.mountaintoys.cn:4483
+const COMMENT_EDGE_HOST = 'b-baaa19jgpl65qwplgj6jhl8ctw8n.edge.mountaintoys.cn';
+const COMMENT_EDGE_ORIGIN = `https://${COMMENT_EDGE_HOST}:4483`;
+const EDGE_PLAYLIST_URL = `${COMMENT_EDGE_ORIGIN}/v1/resource/playlist/abc.m4s?foo=bar`; // /v1/resource/ 下（非 /upgcxcode/）、非默认端口
+const EDGE_PLAIN_URL = `${COMMENT_EDGE_ORIGIN}/foo/bar.m4s`; // 普通路径（非 /v1/resource/、非 /upgcxcode/）、非默认端口
+const EDGE_NO_PORT_RESOURCE_URL = `https://${COMMENT_EDGE_HOST}/v1/resource/abc/def.m4s`; // 默认端口、/v1/resource/ 路径
+const EDGE_NO_PORT_PLAIN_URL = `https://${COMMENT_EDGE_HOST}/foo/bar.m4s`; // 默认端口、普通路径（仅域名后缀）
+const EDGE_OS_MCDN_URL = `https://${COMMENT_EDGE_HOST}/foo/bar.m4s?os=mcdn&upsig=abc`; // 默认端口、query os=mcdn
+const THIRD_PARTY_PORT_URL = 'https://cdn-edge.example.com:8443/media/seg.m4s'; // 未知第三方主机 + 非默认端口
+const THIRD_PARTY_OS_MCDN_URL = 'https://cdn-edge.example.com/media/seg.m4s?os=mcdn&upsig=1'; // 未知第三方主机 + os=mcdn
+const THIRD_PARTY_V1_URL = 'https://cdn-edge.example.com/v1/resource/abc/def.m4s'; // 未知第三方主机 + /v1/resource/ 路径
+
 // (f1) 安装：只做换源，无任何配置入口
-tests.push(['(f1) 干净环境加载：安装成功，v2.0.1 仅做换源（无配置入口）', async () => {
+tests.push(['(f1) 干净环境加载：安装成功，v2.0.2 仅做换源（无配置入口）', async () => {
   const { sb, box } = loadScript({ routes: [] });
   assert.strictEqual(sb.window.__biliSmoothInstalled__, true, 'window.__biliSmoothInstalled__ 应为 true');
   assert.strictEqual(sb.window.__biliSmoothConfig, undefined, '不应暴露任何配置入口（画质/编码/弹幕逻辑已全部移除）');
   const installedLog = box.filter(b => b.level === 'log' && b.text.includes('已安装'));
   assert.strictEqual(installedLog.length, 1, '应恰好输出 1 条安装日志');
-  assert.ok(installedLog[0].text.includes('2.0.1'), '安装日志应含版本号 2.0.1');
+  assert.ok(installedLog[0].text.includes('2.0.2'), '安装日志应含版本号 2.0.2');
   assert.ok(installedLog[0].text.includes('P2P/PCDN'), '安装日志应说明只做 P2P/PCDN 换源');
+  const metaVersion = /@version\s+(\S+)/.exec(SRC);
+  assert.strictEqual(metaVersion && metaVersion[1], '2.0.2', '脚本元数据 @version 应为 2.0.2');
+  assert.ok(/const VERSION = '2\.0\.2';/.test(SRC), 'VERSION 常量应为 2.0.2');
 }]);
 
 // (c) 非 playurl URL 完全透传
@@ -366,6 +394,193 @@ tests.push(['(p8) 真实样本冒烟（全条目主地址均为 mcdn）：换源
   assert.strictEqual(logLine.length, 1, '应输出 1 条换源日志');
 }]);
 
+// (p9) 评论中的第三方 PCDN 边缘主机多路径形态（v2.0.2 回归：旧实现只看 /upgcxcode/ 路径会漏判）
+tests.push(['(p9) 第三方 PCDN 边缘主机多路径形态：无 /upgcxcode/、/v1/resource/、非默认端口、os=mcdn 均识别并换源', async () => {
+  const forms = [
+    ['edge /v1/resource/ 下（非 /upgcxcode/）+ 非默认端口', EDGE_PLAYLIST_URL],
+    ['edge 普通路径（非 /v1/resource/、非 /upgcxcode/）+ 非默认端口', EDGE_PLAIN_URL],
+    ['edge 默认端口 + /v1/resource/ 路径', EDGE_NO_PORT_RESOURCE_URL],
+    ['edge 默认端口 + 普通路径（仅域名后缀）', EDGE_NO_PORT_PLAIN_URL],
+    ['edge 默认端口 + os=mcdn', EDGE_OS_MCDN_URL],
+    ['未知第三方主机 + 非默认端口', THIRD_PARTY_PORT_URL],
+    ['未知第三方主机 + os=mcdn', THIRD_PARTY_OS_MCDN_URL],
+    ['未知第三方主机 + /v1/resource/ 路径', THIRD_PARTY_V1_URL],
+  ];
+  const body = { code: 0, data: { dash: {
+    video: forms.slice(0, 4).map(([, u], i) => ({ id: 32 + i, base_url: u, baseUrl: u, backup_url: [MIRROR_URL] })),
+    audio: forms.slice(4).map(([, u], i) => ({ id: 30232 + i, base_url: u, backup_url: [MIRROR_URL] })),
+  } } };
+  const routes = [{ url: PLAYURL_URL, body }];
+  const { sb, box } = loadScript({ routes });
+  const got = await (await sb.window.fetch(PLAYURL_URL)).json();
+  const entries = [...got.data.dash.video, ...got.data.dash.audio];
+  forms.forEach(([label, url], i) => {
+    const e = entries[i];
+    assert.strictEqual(e.base_url, MIRROR_URL, `${label}：应被判为 PCDN 并换用备用中的正规镜像`);
+    if (e.baseUrl !== undefined) assert.strictEqual(e.baseUrl, MIRROR_URL, `${label}：baseUrl 应同步`);
+    assert.deepStrictEqual(e.backup_url, [url], `${label}：原 PCDN 主地址应挪到备用末尾兜底`);
+  });
+  const logLines = box.filter(b => b.level === 'log' && b.text.includes('playurl 已换源'));
+  assert.strictEqual(logLines.length, 1, '整份响应应只有 1 条换源日志');
+  assert.ok(logLines[0].text.includes(`共 ${forms.length} 条`), `换源日志应记录全部 ${forms.length} 条`);
+}]);
+
+// (p10) 备用列表混入非 /upgcxcode/ 路径的 edge 主机：不得被误判为正规 CDN 提升为主地址
+tests.push(['(p10) 备用列表混入非 /upgcxcode/ 路径的 edge 主机：不会被误提升为主地址，仍选正规镜像', async () => {
+  const body = { code: 0, data: { dash: {
+    video: [
+      { id: 32, base_url: MCDN_URL, baseUrl: MCDN_URL, backup_url: [EDGE_PLAYLIST_URL, MIRROR_URL] },
+      { id: 16, base_url: MCDN_URL, backup_url: [EDGE_NO_PORT_PLAIN_URL, EDGE_OS_MCDN_URL, MIRROR_URL] },
+    ],
+    audio: [
+      { id: 30232, base_url: EDGE_PLAYLIST_URL, backup_url: [EDGE_OS_MCDN_URL, MIRROR_URL] },
+      { id: 30216, base_url: THIRD_PARTY_OS_MCDN_URL, backup_url: [MIRROR_URL] },
+      { id: 30280, base_url: MCDN_URL, backup_url: [THIRD_PARTY_PORT_URL, MIRROR_URL] },
+    ],
+  } } };
+  const routes = [{ url: PLAYURL_URL, body }];
+  const { sb } = loadScript({ routes });
+  const got = await (await sb.window.fetch(PLAYURL_URL)).json();
+  const v = got.data.dash.video;
+  const a = got.data.dash.audio;
+  assert.strictEqual(v[0].base_url, MIRROR_URL, '备用首位的 edge（非 /upgcxcode/）应被判 PCDN，不得提升为主地址');
+  assert.deepStrictEqual(v[0].backup_url, [EDGE_PLAYLIST_URL, MCDN_URL], 'edge 留在备用、原 P2P 主地址挪末尾');
+  assert.strictEqual(v[1].base_url, MIRROR_URL, '备用中的 os=mcdn edge 不得被当作正规备用');
+  assert.deepStrictEqual(v[1].backup_url, [EDGE_NO_PORT_PLAIN_URL, EDGE_OS_MCDN_URL, MCDN_URL], '备用顺序保持（仅移出被提升的镜像）');
+  assert.strictEqual(a[0].base_url, MIRROR_URL, '主地址为 edge 非 /upgcxcode/ 路径时应被识别并换源');
+  assert.deepStrictEqual(a[0].backup_url, [EDGE_OS_MCDN_URL, EDGE_PLAYLIST_URL], '原 edge 主地址应挪到备用末尾兜底');
+  assert.strictEqual(a[1].base_url, MIRROR_URL, '未知第三方主机 + os=mcdn 主地址应换源');
+  assert.strictEqual(a[2].base_url, MIRROR_URL, '未知第三方主机 :8443 主地址应换源');
+  for (const e of [...v, ...a]) {
+    assert.ok(!/mountaintoys|edge\.example\.com:8443|os=mcdn/.test(e.base_url), '换源后主地址不得再是 PCDN 地址');
+  }
+}]);
+
+// (p11) 正常 CDN 不误判（v2.0.2 回归：不得把 upos / akamai / 显式 :443 的 bilivideo 主机当成 PCDN）
+// 每条备用都放入真正规镜像 MIRROR_URL：若主地址被误判为 PCDN，fixStreamEntry 会立刻把 MIRROR_URL 提升为主地址，
+// 从而让下面的“原 Response / 响应体不变 / 无换源日志”断言真正失败（避免备用全 PCDN 导致测试空转）。
+tests.push(['(p11) 正常 CDN 不误判：upos 镜像、akamai（akamaized/akamaihd）、显式 :443 的 bilivideo 主机不被当作 PCDN', async () => {
+  const body = { code: 0, data: { dash: {
+    video: [
+      { id: 32, base_url: 'https://upos-sz-mirrorhw.bilivideo.com:443/upgcxcode/99/91/137649199/137649199_da2x1-1-100110.m4s?os=mirrorhw&upsig=abc',
+        baseUrl: 'https://upos-sz-mirrorhw.bilivideo.com:443/upgcxcode/99/91/137649199/137649199_da2x1-1-100110.m4s?os=mirrorhw&upsig=abc',
+        backup_url: [MIRROR_URL, EDGE_PLAYLIST_URL] },
+      { id: 16, base_url: 'https://upos-hz-mirrorakam.akamaized.net/upgcxcode/99/91/137649199/137649199_da2x1-1-100110.m4s?os=akamai&upsig=abc',
+        backup_url: [MIRROR_URL, EDGE_URL] },
+      { id: 64, base_url: 'https://upos-hz-mirrorakam.akamaihd.net/upgcxcode/99/91/137649199/137649199_da2x1-1-100110.m4s?os=akamai&upsig=abc',
+        backup_url: [MIRROR_URL, EDGE_URL] },
+    ],
+    audio: [
+      { id: 30232, base_url: 'https://upos-sz-mirrorcoso1.bilivideo.com/v1/resource/abc/def.m4s?os=coso1bv&upsig=abc', backup_url: [MIRROR_URL, EDGE_PLAYLIST_URL] },
+      { id: 30216, base_url: 'https://cn-sccd-cm-03-01.bilivideo.com/upgcxcode/99/91/137649199/137649199_da2x1-1-100110.m4s?os=bcache', backup_url: [MIRROR_URL, EDGE_URL] },
+    ],
+  } } };
+  const routes = [{ url: PLAYURL_URL, body }];
+  const { sb, box } = loadScript({ routes });
+  const toasts = captureToasts(sb);
+  const resp = await sb.window.fetch(PLAYURL_URL);
+  assert.strictEqual(resp, routes[0].lastResponse, '正常 CDN 主地址不触发改写，应返回原 Response');
+  assert.deepStrictEqual(await resp.json(), body, '响应体应逐字段一致（备用里的正规镜像不得被提升）');
+  assert.strictEqual(box.filter(b => b.level === 'log' && b.text.includes('playurl 已换源')).length, 0, '不应输出换源日志');
+  assert.strictEqual(toasts.length, 0, '不应弹出换源提示');
+}]);
+
+// (p12) upos-*p2p* 主机族（v2.0.1 可识别；v2.0.2 回归：不得退化为“正规 CDN”）
+const UPOS_P2P_URL = 'https://upos-sz-p2p.bilivideo.com/upgcxcode/99/91/137649199/137649199_da2x1-1-100110.m4s?os=abc&upsig=xyz';
+const UPOS_HZ_P2P_URL = 'https://upos-hz-p2p.bilivideo.com/v1/resource/abc/def.m4s';
+tests.push(['(p12) upos-*p2p* 主机族：主地址被换源，且不会被当作正规备用提升为主地址', async () => {
+  const body = { code: 0, data: { dash: {
+    video: [
+      { id: 32, base_url: UPOS_P2P_URL, backup_url: [MIRROR_URL] },
+      { id: 16, base_url: UPOS_HZ_P2P_URL, backup_url: [MIRROR_URL] },
+      { id: 64, base_url: MCDN_URL, backup_url: [UPOS_P2P_URL, MIRROR_URL] },
+    ],
+    audio: [],
+  } } };
+  const routes = [{ url: PLAYURL_URL, body }];
+  const { sb } = loadScript({ routes });
+  const got = await (await sb.window.fetch(PLAYURL_URL)).json();
+  const v = got.data.dash.video;
+  assert.strictEqual(v[0].base_url, MIRROR_URL, 'upos-sz-p2p 主地址应换用正规镜像');
+  assert.deepStrictEqual(v[0].backup_url, [UPOS_P2P_URL], '原 upos-sz-p2p 主地址应挪到备用末尾兜底');
+  assert.strictEqual(v[1].base_url, MIRROR_URL, 'upos-hz-p2p 主地址应换用正规镜像');
+  assert.deepStrictEqual(v[1].backup_url, [UPOS_HZ_P2P_URL], '原 upos-hz-p2p 主地址应挪到备用末尾兜底');
+  assert.strictEqual(v[2].base_url, MIRROR_URL, '备用中的 upos-sz-p2p 不得被当作正规备用提升为主地址');
+  assert.deepStrictEqual(v[2].backup_url, [UPOS_P2P_URL, MCDN_URL], 'upos-sz-p2p 留在备用，原 mcdn 主地址挪末尾');
+}]);
+
+// (x) XHR 通道换源成功同样输出日志与提示（真实播放页 playurl 走 XHR）
+tests.push(['(x1) XHR text 模式换源成功：输出换源日志并弹一次提示，重复读取不重复报告', async () => {
+  const { sb, box } = loadScript({ routes: [] });
+  const toasts = captureToasts(sb);
+  const xhr = new sb.XMLHttpRequest();
+  xhr.open('GET', PLAYURL_URL);
+  const body = { code: 0, data: { dash: { video: [{ id: 32, base_url: MCDN_URL, backup_url: [MIRROR_URL] }], audio: [] } } };
+  xhr.__text = JSON.stringify(body);
+  xhr.readyState = 4;
+  const got = JSON.parse(xhr.responseText);
+  assert.strictEqual(got.data.dash.video[0].base_url, MIRROR_URL, 'responseText 应已换源');
+  const logLines = () => box.filter(b => b.level === 'log' && b.text.includes('playurl 已换源'));
+  assert.strictEqual(logLines().length, 1, 'XHR 换源成功应输出 1 条换源日志');
+  assert.ok(logLines()[0].text.includes('共 1 条'), '换源日志应含条数');
+  assert.strictEqual(toasts.length, 1, 'XHR 换源成功应弹出右上角提示');
+  assert.ok(toasts[0].includes('已将 1 条 P2P/PCDN 流切换为正规 CDN'), '提示文案应与 fetch 通道一致');
+  const text2 = xhr.responseText;
+  const resp = xhr.response;
+  assert.strictEqual(resp, text2, 'text 模式 response 与 responseText 应一致');
+  assert.strictEqual(logLines().length, 1, '重复读取不得重复输出换源日志');
+  assert.strictEqual(toasts.length, 1, '重复读取不得重复弹提示');
+}]);
+
+tests.push(['(x2) XHR json 模式换源成功：同样输出换源日志与提示', async () => {
+  const { sb, box } = loadScript({ routes: [] });
+  const toasts = captureToasts(sb);
+  const xhr = new sb.XMLHttpRequest();
+  xhr.open('GET', PLAYURL_URL);
+  const raw = JSON.stringify({ code: 0, data: { dash: { video: [{ id: 32, base_url: MCDN_URL, backup_url: [MIRROR_URL] }], audio: [] } } });
+  xhr.__text = raw;
+  xhr.readyState = 4;
+  xhr.responseType = 'json';
+  const got = xhr.response;
+  assert.strictEqual(got.data.dash.video[0].base_url, MIRROR_URL, 'json 模式 response 应已换源');
+  const logLines = () => box.filter(b => b.level === 'log' && b.text.includes('playurl 已换源'));
+  assert.strictEqual(logLines().length, 1, 'json 模式换源成功应输出 1 条换源日志');
+  assert.strictEqual(toasts.length, 1, 'json 模式换源成功应弹出提示');
+  assert.strictEqual(xhr.responseText, raw, 'json 模式 responseText 保持原生文本');
+  assert.strictEqual(xhr.response, got, '再次读取 response 应返回同一改写对象');
+  assert.strictEqual(logLines().length, 1, '重复读取不得重复输出换源日志');
+  assert.strictEqual(toasts.length, 1, '重复读取不得重复弹提示');
+}]);
+
+tests.push(['(x3) XHR 无需换源（主地址已是正规 CDN）：不输出换源日志、不弹提示', async () => {
+  const { sb, box } = loadScript({ routes: [] });
+  const toasts = captureToasts(sb);
+  const xhr = new sb.XMLHttpRequest();
+  xhr.open('GET', PLAYURL_URL);
+  const raw = JSON.stringify({ code: 0, data: { dash: { video: [{ id: 32, base_url: MIRROR_URL, backup_url: [EDGE_URL] }], audio: [] } } });
+  xhr.__text = raw;
+  xhr.readyState = 4;
+  assert.strictEqual(xhr.responseText, raw, '无需换源时响应应原样');
+  assert.strictEqual(box.filter(b => b.level === 'log' && b.text.includes('playurl 已换源')).length, 0, '未改写不得输出换源日志');
+  assert.strictEqual(toasts.length, 0, '未改写不得弹提示');
+}]);
+
+tests.push(['(x4) 同页 fetch 与 XHR 均换源：提示只弹一次，换源日志各记一次', async () => {
+  const body = { code: 0, data: { dash: { video: [{ id: 32, base_url: MCDN_URL, backup_url: [MIRROR_URL] }], audio: [] } } };
+  const routes = [{ url: PLAYURL_URL, body }];
+  const { sb, box } = loadScript({ routes });
+  const toasts = captureToasts(sb);
+  await sb.window.fetch(PLAYURL_URL); // fetch 通道先换源并弹提示
+  const xhr = new sb.XMLHttpRequest();
+  xhr.open('GET', PLAYURL_URL);
+  xhr.__text = JSON.stringify(clone(body));
+  xhr.readyState = 4;
+  JSON.parse(xhr.responseText);
+  const logLines = box.filter(b => b.level === 'log' && b.text.includes('playurl 已换源'));
+  assert.strictEqual(logLines.length, 2, 'fetch 与 XHR 应各输出 1 条换源日志');
+  assert.strictEqual(toasts.length, 1, '右上角提示每页至多一次（fetch 已弹过，XHR 不重复弹）');
+}]);
+
 // (f4) 防重复安装
 tests.push(['(f4) 同一页面二次加载脚本：不重复安装（fetch 引用不变，安装日志仅 1 条）', async () => {
   const { sb, box } = loadScript({ routes: [] });
@@ -378,7 +593,7 @@ tests.push(['(f4) 同一页面二次加载脚本：不重复安装（fetch 引�
 
 /* ---------------- main ---------------- */
 (async () => {
-  console.log('=== bilibili-smooth.user.js 回放测试（v2.0.1：仅 P2P/PCDN 换源） ===');
+  console.log('=== bilibili-smooth.user.js 回放测试（v2.0.2：仅 P2P/PCDN 换源） ===');
   console.log(`样本来源：${provenance.playurlUrl}`);
   console.log(`  bvid=${provenance.bvid} cid=${provenance.cid} 抓取时间=${provenance.fetchedAt} 匿名=${provenance.anonymous} fetch模式=${JSON.stringify(provenance.fetchMode)}`);
   const mcdnCount = JSON.stringify(sample).match(/mcdn/g);

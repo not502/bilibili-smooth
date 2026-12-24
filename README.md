@@ -1,8 +1,8 @@
 # B站流畅播放
 
-篡改猴（Tampermonkey）脚本：把 B 站 playurl 下发的 P2P/PCDN 流（`*.mcdn.bilivideo.cn`、`*.szbdyd.com`、第三方 PCDN 边缘等）换回响应内自签名的正规 CDN 源，缓解播放缓冲卡顿。零配置，不改画质、编码、弹幕等任何播放设置。
+篡改猴（Tampermonkey）脚本：把 B 站 playurl 下发的 P2P/PCDN 流（`*.mcdn.bilivideo.cn`、`*.szbdyd.com`、`*.edge.mountaintoys.cn` 等第三方 PCDN 边缘）换回响应内自签名的正规 CDN 源，缓解播放缓冲卡顿。零配置，不改画质、编码、弹幕等任何播放设置。
 
-仓库：<https://github.com/not502/bilibili-smooth> · 当前版本 v2.0.1
+仓库：<https://github.com/not502/bilibili-smooth> · 当前版本 v2.0.2
 
 ## 背景
 
@@ -30,9 +30,14 @@ B 站会按调度策略把部分播放流的主地址指向 P2P/PCDN 节点（�
 
 ## 工作原理
 
-- 在 `document-start` 注入，同时覆盖三条数据通道：`window.fetch`、`XMLHttpRequest`（`open` 时按 URL 标记、响应就绪后处理）与 `window.__playinfo__`（属性拦截；注入晚于页面内联脚本时就地处理已有值）。
+- 在 `document-start` 注入，同时覆盖三条数据通道：`window.fetch`、`XMLHttpRequest`（`open` 时按 URL 标记、响应就绪后处理）与 `window.__playinfo__`（属性拦截；注入晚于页面内联脚本时就地处理已有值）。三条通道换源成功时都会输出换源日志并触发首次提示。
 - 用正则识别 playurl 类接口（`PLAYURL_RE`，见脚本源码）：`/x/`、`/pgc/`、`/pugv/` 命名空间的 `/player/` 路径，其后为 `wbi/`、`web/`、`web/v2/` 之一或直接跟 `playurl`；负向断言排除 `playurlsv` 等以 playurl 开头的其他接口名。
-- 按主机特征识别 P2P/PCDN 节点：`*.mcdn.bilivideo.(cn|com)`、`p2p.bilivideo`、`*.szbdyd.com`，以及带 B 站取流路径的第三方边缘域名。
+- 按主机与行为特征识别 P2P/PCDN 节点（不依赖 URL 路径一定以 `/upgcxcode/` 开头）：
+  1. **已知 PCDN 域名族**：`*.mcdn.bilivideo.(cn|com|net)`、`*.pcdn.bilivideo.(cn|com|net)`、`*p2p.bilivideo.(cn|com|net)`（含 `upos-sz-p2p` / `upos-hz-p2p` 等）、`*.szbdyd.com`、`*.mountaintoys.cn`、`*.nexusedgeio.com`、`*.ahdohpiechei.com`，以及 `upos-*302*`、`upos-sz-mirror14b.bilivideo.com` 等社区确认的 PCDN 节点；
+  2. **非默认端口**：80/443 以外的端口（如 `:4483`、`:8082`，PCDN 边缘常用端口）；
+  3. **query 带 `os=mcdn`**：用于识别伪装成普通域名的 PCDN（如 `*.edge.mountaintoys.cn`）；
+  4. **带 B 站取流路径（`/upgcxcode/`、`/v1/resource/`）的第三方主机**：排除 `*.bilivideo.*` 与 `*.akamaized.net` / `*.akamaihd.net` / `*.akamaiedge.net` 后，其余主机带上述路径即视为 PCDN。
+  正常 upos 镜像（`upos-*p2p*` 除外）、`*.akamaized.net` / `*.akamaihd.net` / `*.akamaiedge.net` 以及默认端口（含显式 `:443`）的 bilivideo 主机不会被误判为 PCDN；URL 解析异常时按非 PCDN 安全回退。
 - 主地址为 P2P 且备用列表中存在非 P2P 自签名地址时，将其提升为主地址（`base_url`/`baseUrl` 同步），原 P2P 地址追加为最后备用；覆盖 DASH 的 video/audio/dolby/flac 与渐进式 durl。
 - 备用不可用或处理异常时，一律保持原始响应，失败自动回退。
 
@@ -42,8 +47,8 @@ B 站会按调度策略把部分播放流的主地址指向 P2P/PCDN 节点（�
 node test/harness/run-tests.js
 ```
 
-- 18 用例回放测试，需 Node 18+（用到 `structuredClone` 与内置 `Response`/`Headers`）。
-- 测试在桩化环境中真实 eval 脚本源码，fetch、XHR、`__playinfo__` 三条通道均有回放用例；真实抓取样本用于 fetch 通道换源冒烟、view 接口透传与 XHR 未就绪透传校验，其余用例使用合成响应。
+- 26 用例回放测试，需 Node 18+（用到 `structuredClone` 与内置 `Response`/`Headers`）。
+- 测试在桩化环境中真实 eval 脚本源码，fetch、XHR、`__playinfo__` 三条通道均有回放用例；真实抓取样本用于 fetch 通道换源冒烟、view 接口透传与 XHR 未就绪透传校验，其余用例使用合成响应。另有回归用例覆盖第三方 PCDN 边缘主机多路径形态判定、备用列表混入 edge 主机不被误提升、正常 CDN 不误判（备用含真正规镜像，误判即会触发改写）、`upos-*p2p*` 主机族识别，以及 XHR 通道换源成功的日志/提示。
 - 样本已含在 `test/samples/`（`playurl.json`、`view.json`、`provenance.json`），为匿名请求真实 B 站接口的原始响应；来源与抓取方式见 `provenance.json`，抓取脚本为 `test/harness/fetch-samples.mjs`（匿名直取，遇 412 风控自动带浏览器 UA + Referer 重试）。
 
 ## 局限
