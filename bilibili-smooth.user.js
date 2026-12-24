@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站流畅播放
 // @namespace    https://github.com/not502/bilibili-smooth
-// @version      2.0.2
+// @version      2.0.4
 // @description  把 B 站 playurl 下发的 P2P/PCDN 流换回正规 CDN 源，缓解播放卡顿；不改画质、编码、弹幕等任何播放设置。
 // @author       renji
 // @match        https://www.bilibili.com/*
@@ -12,9 +12,10 @@
 // @license      MIT
 // ==/UserScript==
 
-// 只做一件事：playurl 主地址为 P2P/PCDN 节点时，换用响应内 B 站自签名的正规 CDN 备用地址
-// （新版签名绑定主机，伪造签名实测 403，故绝不自己拼 URL）；原 P2P 地址追加为最后备用，
-// 换源失败自动回退，绝不比改写前更差。任何异常一律回退原始响应。
+// 只做一件事：playurl 主地址为 P2P/PCDN 节点时，换用响应内 B 站自签名的正规 CDN 备用地址；
+// 同时清除备用列表（backup_url/backupUrl）里的 P2P/PCDN 地址，避免播放器失败/慢速换线时又切回 PCDN。
+// 对改后的 upos 镜像主地址，用响应内其他 upos 镜像主机补充备线（路径/签名参数保持一致），让播放器只在 CDN 间换线。
+// 任何异常一律回退原始响应。
 
 (function () {
   'use strict';
@@ -22,9 +23,44 @@
   if (window.__biliSmoothInstalled__) return; // 防重复安装
   window.__biliSmoothInstalled__ = true;
 
-  const VERSION = '2.0.2';
+  const VERSION = '2.0.4';
   const log = (...a) => { try { console.log('[BiliSmooth]', ...a); } catch (e) { /* 忽略 */ } };
   const warn = (...a) => { try { console.warn('[BiliSmooth]', ...a); } catch (e) { /* 忽略 */ } };
+
+  // 屏蔽 B 站 P2P/NC SDK：播放器高码率下会通过 nc-loader 创建 bpNC_<iid>，以 NCLoader 走 P2P/NC 通道取流，
+  // 绕开直连 CDN 并可能参与做种，导致 buffer 掉底卡顿。屏蔽 BPP2PSDK（并禁用已存在的 bpNC 对象）后，
+  // 播放器回退到标准 HTTPLoader 直取 CDN。只改 playurl URL 无法阻止这条通道。
+  function disablePcdnSdk() {
+    try {
+      for (const k of Object.keys(window)) {
+        if (!/^bpNC(?:_[A-Za-z0-9]+)?$/.test(k)) continue;
+        try {
+          const sdk = window[k];
+          if (!sdk || typeof sdk !== 'object') continue;
+          sdk.allowDPGetDataByNC = () => false;
+          sdk.allowDPSaveDataByNC = () => false;
+          sdk.getData = () => Promise.reject(new Error('BiliSmooth: NC disabled'));
+          sdk.saveData = () => {};
+        } catch (e) { /* 忽略单个对象异常 */ }
+      }
+    } catch (e) { /* 忽略 */ }
+    try {
+      Object.defineProperty(window, 'BPP2PSDK', {
+        configurable: false,
+        enumerable: false,
+        get() { return undefined; },
+        set() { /* 忽略 nc-loader 的 UMD 赋值 */ }
+      });
+    } catch (e) {
+      try {
+        window.BPP2PSDK = undefined;
+        for (const k of Object.keys(window)) {
+          if (/^__BPP2PSDK_/.test(k)) { try { delete window[k]; } catch (e2) { /* 忽略 */ } }
+        }
+      } catch (e2) { /* 忽略 */ }
+    }
+  }
+  disablePcdnSdk();
 
   // playurl 类接口：UGC /x/player[/wbi]/playurl、番剧 /pgc/player/web[/wbi][/v2]/playurl、课程 /pugv/player/web/playurl
   const PLAYURL_RE = /\/(?:x|pgc|pugv)\/player\/(?:wbi\/|web\/(?:v2\/)?)?playurl(?![\w.-])/i;
@@ -125,25 +161,116 @@
     }
   }
 
+  // upos 镜像主机族（同一路径/签名参数可跨镜像主机使用；用于补充 CDN 备线）
+  const UPOS_MIRROR_HOST_RE = /^upos-[a-z0-9-]+\.bilivideo\.com$/i;
+  const MAX_ALT_MIRRORS = 4;
+
+  function hostOfUrl(u) {
+    const p = parseStreamUrl(u);
+    return p ? (p.port ? `${p.host}:${p.port}` : p.host) : 'unknown';
+  }
+
+  function isUposMirrorUrl(u) {
+    if (typeof u !== 'string' || isP2PUrl(u)) return false;
+    const p = parseStreamUrl(u);
+    return !!p && UPOS_MIRROR_HOST_RE.test(p.host);
+  }
+
+  // 换 host 但保留 path/query（B 站 playurl 签名参数在 upos 镜像间通用）
+  function swapHost(u, host) {
+    return u.replace(/^(?:https?:)?\/\/[^/]+/i, `https://${host}`);
+  }
+
+  // 收集响应内出现过的正规 upos 镜像主机，作为换源后的 CDN 备线池
+  function collectMirrorHosts(e, stats) {
+    try {
+      if (!e || typeof e !== 'object') return;
+      const add = (u) => {
+        if (!isUposMirrorUrl(u)) return;
+        const p = parseStreamUrl(u);
+        if (p && stats.mirrorHosts.indexOf(p.host) < 0) stats.mirrorHosts.push(p.host);
+      };
+      for (const k of ['base_url', 'baseUrl', 'url']) add(e[k]);
+      for (const k of ['backup_url', 'backupUrl']) {
+        if (Array.isArray(e[k])) for (const u of e[k]) add(u);
+      }
+    } catch (err) { /* 单条失败不影响其余 */ }
+  }
+
   // 换源一个流条目（dash.video/audio 或 durl 元素）
   function fixStreamEntry(e, stats) {
     try {
       if (!e || typeof e !== 'object') return;
-      const bkKey = Array.isArray(e.backup_url) ? 'backup_url' : (Array.isArray(e.backupUrl) ? 'backupUrl' : null);
       const baseKeys = ['base_url', 'baseUrl', 'url'].filter(k => typeof e[k] === 'string' && e[k]);
-      if (baseKeys.length === 0 || !isP2PUrl(e[baseKeys[0]]) || !bkKey) return;
-      const arr = e[bkKey];
-      let idx = -1; // 找备用中第一个非 P2P 地址（B 站自签名）
-      for (let i = 0; i < arr.length; i++) {
-        if (typeof arr[i] === 'string' && arr[i] && !isP2PUrl(arr[i])) { idx = i; break; }
+      const bkKeys = ['backup_url', 'backupUrl'].filter(k => Array.isArray(e[k]));
+      if (baseKeys.length === 0 || bkKeys.length === 0) return;
+      const base = e[baseKeys[0]];
+      const baseIsP2P = isP2PUrl(base);
+
+      // 合并两套备用字段（两者独立存在时内容可能不同）
+      const allBackups = [];
+      for (const k of bkKeys) {
+        for (const u of e[k]) {
+          if (typeof u === 'string' && u && allBackups.indexOf(u) < 0) allBackups.push(u);
+        }
       }
-      if (idx < 0) return; // 备用也全是 P2P：宁可不改
-      const orig = e[baseKeys[0]];
-      const fixed = arr.splice(idx, 1)[0];
-      for (const k of baseKeys) { if (isP2PUrl(e[k])) e[k] = fixed; } // base_url / baseUrl 同步
-      stats.count++;
-      try { stats.hosts.push(new URL(orig).host); } catch (err) { stats.hosts.push('unknown'); }
-      if (arr.indexOf(orig) < 0) arr.push(orig); // 原 P2P 地址挪到备用末尾兜底
+
+      let fixed = null;
+      if (baseIsP2P) {
+        for (const u of allBackups) {
+          if (!isP2PUrl(u)) { fixed = u; break; }
+        }
+        if (!fixed) return; // 备用也全是 P2P：宁可不改
+      }
+
+      // 备用列表一律清除 P2P/PCDN（避免播放器失败/慢速轮询时又切回 PCDN）
+      const cleanBackups = [];
+      for (const u of allBackups) {
+        if (u === fixed || isP2PUrl(u)) continue;
+        if (cleanBackups.indexOf(u) < 0) cleanBackups.push(u);
+      }
+
+      if (baseIsP2P) {
+        for (const k of baseKeys) e[k] = fixed; // base_url / baseUrl 同步
+        // 对 upos 镜像主地址，用响应内其他 upos 镜像补充备线，让慢速/超时换线只在 CDN 间进行
+        const fp = parseStreamUrl(fixed);
+        if (fp && UPOS_MIRROR_HOST_RE.test(fp.host) && !isKnownP2PHost(fp.host)) {
+          const usedHosts = [];
+          for (const u of [fixed, ...cleanBackups]) {
+            const p = parseStreamUrl(u);
+            if (p) usedHosts.push(p.host);
+          }
+          let added = 0;
+          for (const h of stats.mirrorHosts) {
+            if (added >= MAX_ALT_MIRRORS) break;
+            if (h === fp.host || usedHosts.indexOf(h) >= 0) continue;
+            const alt = swapHost(fixed, h);
+            if (cleanBackups.indexOf(alt) < 0) {
+              cleanBackups.push(alt);
+              usedHosts.push(h);
+              added++;
+            }
+          }
+        }
+        stats.count++;
+        stats.hosts.push(hostOfUrl(base));
+        stats.targets.push(hostOfUrl(fixed));
+      } else {
+        // 主地址已是正规 CDN 时也清理备用里的 PCDN；仅当原始备份字段确实变化才计改动
+        let changed = false;
+        for (const k of bkKeys) {
+          if (e[k].length !== cleanBackups.length) { changed = true; break; }
+          for (let i = 0; i < e[k].length; i++) {
+            if (e[k][i] !== cleanBackups[i]) { changed = true; break; }
+          }
+          if (changed) break;
+        }
+        if (!changed) return;
+        stats.cleaned++;
+      }
+
+      // 同步 backup_url / backupUrl（用独立副本，避免同一数组对象被播放器二次 shift）
+      for (const k of bkKeys) e[k] = cleanBackups.slice();
     } catch (err) { /* 单条失败不影响其余 */ }
   }
 
@@ -156,20 +283,27 @@
       if (holder.dash.flac && holder.dash.flac.audio) lists.push([holder.dash.flac.audio]);
     }
     if (Array.isArray(holder.durl)) lists.push(holder.durl);
+    for (const list of lists) for (const e of list) collectMirrorHosts(e, stats);
     for (const list of lists) for (const e of list) fixStreamEntry(e, stats);
   }
 
-  // 处理一个 playurl 响应体（原地修改）：只做 P2P/PCDN 换源
+  // 处理一个 playurl 响应体（原地修改）：只做 P2P/PCDN 换源与备用清理
   function processPlayinfoBody(root) {
     try {
       if (!root || typeof root !== 'object') return NO_CHANGE;
       if (root.code != null && +root.code !== 0) return NO_CHANGE; // 接口错误体不动
       const holder = findStreamHolder(root);
       if (!holder) return NO_CHANGE;
-      const stats = { count: 0, hosts: [] };
+      const stats = { count: 0, cleaned: 0, hosts: [], targets: [], mirrorHosts: [] };
       fixStreamHolder(holder, stats);
-      if (stats.count === 0) return NO_CHANGE;
-      return { changed: true, pcdn: stats.count, hosts: stats.hosts.slice(0, 4) };
+      if (stats.count === 0 && stats.cleaned === 0) return NO_CHANGE;
+      return {
+        changed: true,
+        pcdn: stats.count,
+        cleaned: stats.cleaned,
+        hosts: stats.hosts.slice(0, 4),
+        targets: stats.targets.slice(0, 4),
+      };
     } catch (e) {
       warn('playinfo 处理异常，保持原响应：', e && e.message);
       return NO_CHANGE;
@@ -198,9 +332,13 @@
 
   function reportRewrite(res) {
     try {
-      const hosts = res.hosts && res.hosts.length ? `（${res.hosts.join('、')} 等）` : '';
-      log(`playurl 已换源：P2P/PCDN → 正规CDN，共 ${res.pcdn} 条${hosts}`);
-      showToast(`B站流畅播放：已将 ${res.pcdn} 条 P2P/PCDN 流切换为正规 CDN`);
+      if (res.pcdn > 0) {
+        const hosts = res.hosts && res.hosts.length ? `（${res.hosts.join('、')} 等）` : '';
+        const targets = res.targets && res.targets.length ? ` → ${res.targets.join('、')}` : '';
+        log(`playurl 已换源：P2P/PCDN → 正规CDN，共 ${res.pcdn} 条${hosts}${targets}`);
+        showToast(`B站流畅播放：已将 ${res.pcdn} 条 P2P/PCDN 流切换为正规 CDN`);
+      }
+      if (res.cleaned > 0) log(`playurl 已清理备用列表中的 PCDN 地址，共 ${res.cleaned} 条`);
     } catch (e) { /* 忽略 */ }
   }
 
